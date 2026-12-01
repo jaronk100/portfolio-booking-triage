@@ -17,3 +17,6 @@ testbook
 langchain-openai
 langchain-chroma
 chromadb
+
+# Graph diagram rendering (draw_ascii)
+grandalf
