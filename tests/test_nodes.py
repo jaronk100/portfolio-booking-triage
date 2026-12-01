@@ -29,8 +29,12 @@ requires_llm = pytest.mark.skipif(
 )
 
 # Cells with no network or API calls. Executed once per test module.
-DETERMINISTIC_CELLS = ["config", "calendar_data", "schemas", "state", "sanitizer", "extractor", "retriever", "conflict_checker", "drafter", "compliance", "terminal_nodes", "routing_sanitizer", "retry_loop", "graph"]
+DETERMINISTIC_CELLS = ["config", "calendar_data", "schemas", "state", "sanitizer", "extractor", "retriever", "conflict_checker", "drafter", "compliance", "terminal_nodes", "routing_sanitizer", "retry_loop", "approval_gate", "human_input", "graph", "runner"]
 LLM_CELLS = ["config", "secrets", "schemas", "state", "llm", "sanitizer", "extractor", "retriever", "conflict_checker", "drafter", "compliance", "terminal_nodes"]
+
+# Run the tests in the same kernel the notebook declares (the project's .venv), not whatever
+# "python3" happens to point to on this machine.
+KERNEL_NAME = json.loads(NOTEBOOK.read_text(encoding="utf-8"))["metadata"]["kernelspec"]["name"]
 
 OFFER_EMAILS = json.loads((ROOT / "data" / "offer_emails.json").read_text(encoding="utf-8"))
 EMAILS_BY_ID = {e["id"]: e for e in OFFER_EMAILS}
@@ -43,13 +47,13 @@ def as_input_email(case: dict) -> dict:
 
 @pytest.fixture(scope="module")
 def tb():
-    with testbook(NOTEBOOK, execute=DETERMINISTIC_CELLS, timeout=120) as nb:
+    with testbook(NOTEBOOK, execute=DETERMINISTIC_CELLS, timeout=120, kernel_name=KERNEL_NAME) as nb:
         yield nb
 
 
 @pytest.fixture(scope="module")
 def tb_llm():
-    with testbook(NOTEBOOK, execute=LLM_CELLS, timeout=300) as nb:
+    with testbook(NOTEBOOK, execute=LLM_CELLS, timeout=300, kernel_name=KERNEL_NAME) as nb:
         yield nb
 
 
@@ -575,7 +579,7 @@ def test_flag_manual_rewrite(tb):
 def tb_fake_llm():
     """A separate kernel where every LLM-backed step is replaced by a deterministic fake,
     so the whole graph can run end to end without an API key."""
-    with testbook(NOTEBOOK, execute=DETERMINISTIC_CELLS, timeout=120) as nb:
+    with testbook(NOTEBOOK, execute=DETERMINISTIC_CELLS, timeout=120, kernel_name=KERNEL_NAME) as nb:
         nb.inject(
             "def injection_sanitizer(state):\n"
             "    return {'injection_detected': False, 'injection_reasons': []}\n"
@@ -591,26 +595,40 @@ def tb_fake_llm():
             "def compliance_validator(state):\n"
             "    passed = _COMPLIANCE_RESULTS.pop(0)\n"
             "    return {'compliance_passed': passed, 'compliance_feedback': [] if passed else ['fix it']}\n"
+            "import tempfile\n"
+            "_TMP = Path(tempfile.mkdtemp())\n"
+            "OFFER_LOG = _TMP / 'offer_log.jsonl'\n"
         )
         yield nb
 
 
-def run_fake_graph(nb, compliance_results: list) -> dict:
+def run_fake_graph(nb, compliance_results: list, decision: dict = None) -> dict:
+    """Run the full graph (fake LLM steps) to the approval gate, then resume with `decision`."""
+    decision = decision or {"decision": "approve"}
     nb.inject(
         f"_FAKE_OFFER = {make_offer()!r}\n"
         "_draft_calls.clear()\n"
         f"_COMPLIANCE_RESULTS[:] = {compliance_results!r}\n"
-        "_final = build_graph().invoke({'email': {'sender': 's', 'subject': 's', 'body': 'b', 'received_date': '2026-12-01'},\n"
-        "                               'retry_count': 0})\n"
-        "_summary = {'retry_count': _final['retry_count'], 'draft': _final['draft'],\n"
-        "            'needs_manual_rewrite': _final.get('needs_manual_rewrite', False), 'drafts': list(_draft_calls)}\n"
+        "_g = build_graph(checkpointer=make_checkpointer(_TMP / 'cp.db'))\n"
+        "_cfg = {'configurable': {'thread_id': uuid.uuid4().hex}}\n"
+        "_g.invoke({'email': {'sender': 's', 'subject': 's', 'body': 'b', 'received_date': '2026-12-01'},\n"
+        "           'retry_count': 0}, _cfg)\n"
+        "_paused = _g.get_state(_cfg)\n"
+        "_packet = _paused.tasks[0].interrupts[0].value\n"
+        f"_g.invoke(Command(resume={decision!r}), _cfg)\n"
+        "_final = _g.get_state(_cfg).values\n"
+        "_summary = {'paused_at': list(_paused.next), 'packet_flag': _packet['needs_manual_rewrite'],\n"
+        "            'retry_count': _final['retry_count'], 'draft': _final['draft'],\n"
+        "            'needs_manual_rewrite': _final.get('needs_manual_rewrite', False), 'drafts': list(_draft_calls),\n"
+        "            'final_sent': _final['final_sent'], 'human_decision': _final['human_decision']['decision']}\n"
     )
     return nb.ref("_summary")
 
 
 def test_loop_passes_first_time(tb_fake_llm):
     s = run_fake_graph(tb_fake_llm, [True])
-    assert s == {"retry_count": 0, "draft": "draft #1", "needs_manual_rewrite": False, "drafts": [False]}
+    assert s["retry_count"] == 0 and s["draft"] == "draft #1" and s["drafts"] == [False]
+    assert s["needs_manual_rewrite"] is False
 
 
 def test_loop_recovers_after_one_retry(tb_fake_llm):
@@ -625,3 +643,74 @@ def test_loop_is_bounded_by_max_retries(tb_fake_llm):
     assert s["retry_count"] == 2
     assert s["drafts"] == [False, True, True]   # 1 + MAX_RETRIES drafts in total
     assert s["needs_manual_rewrite"] is True
+
+
+# ---------------------------------------------------------------------------
+# Human approval gate: interrupt(), resume, SqliteSaver persistence
+# ---------------------------------------------------------------------------
+
+def test_graph_pauses_at_human_approval_before_sending(tb_fake_llm):
+    s = run_fake_graph(tb_fake_llm, [True])
+    assert s["paused_at"] == ["human_approval"]
+
+
+def test_resume_with_approve_sends_draft(tb_fake_llm):
+    s = run_fake_graph(tb_fake_llm, [True], {"decision": "approve"})
+    assert s["human_decision"] == "approve" and s["final_sent"] == "draft #1"
+
+
+def test_resume_with_edit_sends_edited_text(tb_fake_llm):
+    s = run_fake_graph(tb_fake_llm, [True], {"decision": "edit", "edited_draft": "my version"})
+    assert s["final_sent"] == "my version"
+
+
+def test_resume_with_reject_sends_nothing(tb_fake_llm):
+    s = run_fake_graph(tb_fake_llm, [True], {"decision": "reject"})
+    assert s["final_sent"] is None
+
+
+def test_manual_rewrite_flag_reaches_the_reviewer(tb_fake_llm):
+    s = run_fake_graph(tb_fake_llm, [False, False, False])
+    assert s["packet_flag"] is True and s["paused_at"] == ["human_approval"]
+
+
+def test_paused_thread_resumes_from_a_fresh_graph_and_connection(tb_fake_llm):
+    tb_fake_llm.inject(
+        f"_FAKE_OFFER = {make_offer()!r}\n"
+        "_draft_calls.clear()\n"
+        "_COMPLIANCE_RESULTS[:] = [True]\n"
+        "_db = _TMP / 'persist.db'\n"
+        "_cfg = {'configurable': {'thread_id': 'persist-test'}}\n"
+        "_s1 = make_checkpointer(_db)\n"
+        "build_graph(checkpointer=_s1).invoke({'email': {'sender': 's', 'subject': 's', 'body': 'b', 'received_date': '2026-12-01'}, 'retry_count': 0}, _cfg)\n"
+        "_s1.conn.close()\n"
+        "_g2 = build_graph(checkpointer=make_checkpointer(_db))\n"
+        "_next_before = list(_g2.get_state(_cfg).next)\n"
+        "_g2.invoke(Command(resume={'decision': 'approve'}), _cfg)\n"
+        "_persist = {'next_before': _next_before, 'sent': _g2.get_state(_cfg).values['final_sent']}\n"
+    )
+    assert tb_fake_llm.ref("_persist") == {"next_before": ["human_approval"], "sent": "draft #1"}
+
+
+def test_invalid_resume_value_is_rejected(tb_fake_llm):
+    tb_fake_llm.inject(
+        "try:\n"
+        "    human_approval_check = ApprovalDecision.model_validate({'decision': 'send it anyway'})\n"
+        "    _invalid_ok = False\n"
+        "except Exception:\n"
+        "    _invalid_ok = True\n"
+    )
+    assert tb_fake_llm.ref("_invalid_ok") is True
+
+
+def test_scripted_mode_collects_decisions_in_order(tb):
+    tb.inject(
+        "_saved_mode, _saved_list = HUMAN_INPUT_MODE, list(SCRIPTED_DECISIONS)\n"
+        "HUMAN_INPUT_MODE = 'scripted'\n"
+        "SCRIPTED_DECISIONS[:] = ['edit', 'reject']\n"
+        "_d = [get_human_approval('Hi,\\n\\nBody\\n\\nBest,\\nThe Booking Team').model_dump() for _ in range(3)]\n"
+        "HUMAN_INPUT_MODE = _saved_mode; SCRIPTED_DECISIONS[:] = _saved_list\n"
+    )
+    d = tb.ref("_d")
+    assert [x["decision"] for x in d] == ["edit", "reject", "approve"]
+    assert "Booking Coordinator" in d[0]["edited_draft"]
