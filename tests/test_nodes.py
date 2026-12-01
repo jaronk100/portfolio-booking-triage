@@ -29,8 +29,8 @@ requires_llm = pytest.mark.skipif(
 )
 
 # Cells with no network or API calls. Executed once per test module.
-DETERMINISTIC_CELLS = ["config", "calendar_data", "schemas", "state", "sanitizer", "extractor", "retriever", "conflict_checker"]
-LLM_CELLS = ["config", "secrets", "schemas", "state", "llm", "sanitizer", "extractor", "retriever", "conflict_checker"]
+DETERMINISTIC_CELLS = ["config", "calendar_data", "schemas", "state", "sanitizer", "extractor", "retriever", "conflict_checker", "drafter", "compliance", "terminal_nodes"]
+LLM_CELLS = ["config", "secrets", "schemas", "state", "llm", "sanitizer", "extractor", "retriever", "conflict_checker", "drafter", "compliance", "terminal_nodes"]
 
 OFFER_EMAILS = json.loads((ROOT / "data" / "offer_emails.json").read_text(encoding="utf-8"))
 EMAILS_BY_ID = {e["id"]: e for e in OFFER_EMAILS}
@@ -324,3 +324,170 @@ def test_missing_date_is_incomplete(tb, calendar_db):
 def test_name_resolution_tolerates_informal_names(tb, calendar_db):
     v = check(tb, calendar_db, artist_name="lantern society", venue_name="union transfer", venue_city=None)
     assert v["artist_id"] == "A2" and v["venue_id"] == "V14"
+
+
+# ---------------------------------------------------------------------------
+# Drafter: deterministic action choice and template tool
+# ---------------------------------------------------------------------------
+
+def make_verdict(**overrides) -> dict:
+    verdict = {"status": "clean", "artist_id": "A2", "venue_id": "V14", "market_tier": "primary",
+               "minimum_guarantee": 20000, "below_minimum": False, "conflicts": [], "notes": [], "missing": []}
+    verdict.update(overrides)
+    return verdict
+
+
+CAL = {"kind": "calendar", "detail": "x", "event_id": "E1"}
+RAD = {"kind": "radius", "detail": "x", "event_id": "E2"}
+LOW = {"kind": "below_minimum", "detail": "x", "event_id": None}
+
+
+@pytest.mark.parametrize("offer_kw, verdict_kw, expected", [
+    ({}, {}, "accept"),
+    ({}, {"status": "conflict", "conflicts": [LOW], "below_minimum": True}, "counter"),
+    ({}, {"status": "conflict", "conflicts": [CAL]}, "decline"),
+    ({}, {"status": "conflict", "conflicts": [RAD]}, "decline"),
+    ({"needs_clarification": True}, {}, "request_clarification"),
+    ({}, {"status": "incomplete", "missing": ["show date"]}, "request_clarification"),
+    # precedence: a hard conflict beats ambiguity; ambiguity beats below-minimum
+    ({"needs_clarification": True}, {"status": "conflict", "conflicts": [CAL, LOW], "below_minimum": True}, "decline"),
+    ({"needs_clarification": True}, {"status": "conflict", "conflicts": [LOW], "below_minimum": True}, "request_clarification"),
+])
+def test_choose_draft_action(tb, offer_kw, verdict_kw, expected):
+    assert tb.ref("choose_draft_action")(make_offer(**offer_kw), make_verdict(**verdict_kw)) == expected
+
+
+def test_render_email_template(tb):
+    text = tb.ref("render_email")("counter", make_offer(), "Body text.")
+    assert text.startswith("Subject: Re: The Lantern Society - Union Transfer - 2027-09-11 (counter-offer)")
+    assert "Hi Dana," in text and text.rstrip().endswith("The Booking Team")
+
+
+def test_render_email_without_contact_or_date(tb):
+    text = tb.ref("render_email")("request_clarification", make_offer(contact_name=None, show_date=None), "Q?")
+    assert "date TBC" in text and "Hi there," in text
+
+
+# ---------------------------------------------------------------------------
+# Compliance validator: deterministic rule checks
+# ---------------------------------------------------------------------------
+
+PROMOTERS = ["Harbor & Pine Presents", "Cascadia Presents", "Mountain Line Presents", "Lone Star Sound"]
+ARTISTS = ["Marlowe Vance", "The Lantern Society", "DJ Sola"]
+
+
+def rules(tb, draft, action, offer=None, verdict=None):
+    return tb.ref("rule_based_compliance_checks")(
+        draft, action, offer or make_offer(), verdict or make_verdict(), PROMOTERS, ARTISTS)
+
+
+def test_find_dollar_amounts(tb):
+    assert tb.ref("find_dollar_amounts")("We can do $22,000 vs 85%, or $17.5k flat, maybe $9K") == [22000.0, 17500.0, 9000.0]
+
+
+def test_rules_pass_clean_accept(tb):
+    assert rules(tb, "We're happy to accept $24,000 vs 85% for Sept 11 with Harbor & Pine.", "accept") == []
+
+
+def test_rules_fail_accepting_below_minimum(tb):
+    v = make_verdict(status="conflict", below_minimum=True, conflicts=[LOW])
+    problems = rules(tb, "We're happy to accept the offer at $6,500.", "accept", verdict=v)
+    assert any("below the $20,000 minimum" in p for p in problems)
+
+
+def test_rules_fail_accept_language_even_in_a_counter(tb):
+    v = make_verdict(status="conflict", below_minimum=True, conflicts=[LOW])
+    problems = rules(tb, "We accept the offer, and would love $22,000.", "counter", verdict=v)
+    assert any("accepts an offer below" in p for p in problems)
+
+
+def test_rules_counter_must_propose_at_least_minimum(tb):
+    v = make_verdict(status="conflict", below_minimum=True, conflicts=[LOW])
+    assert any("does not propose" in p for p in rules(tb, "Could you come up to $15,000?", "counter", verdict=v))
+    assert rules(tb, "Could you come up to $22,000 vs 85% of net?", "counter", verdict=v) == []
+
+
+def test_rules_fail_accepting_conflicted_date(tb):
+    v = make_verdict(status="conflict", conflicts=[CAL])
+    assert any("calendar or radius conflict" in p for p in rules(tb, "Sounds great.", "accept", verdict=v))
+
+
+def test_rules_fail_naming_another_promoter_or_artist(tb):
+    problems = rules(tb, "Cascadia paid more for a similar room, and DJ Sola played there last year.", "decline")
+    assert any("Cascadia" in p for p in problems)
+    assert any("DJ Sola" in p for p in problems)
+
+
+def test_rules_allow_naming_own_promoter_and_artist(tb):
+    assert rules(tb, "Thanks to Harbor & Pine for thinking of The Lantern Society.", "decline") == []
+
+
+def test_rules_fail_mentioning_internal_notes(tb):
+    assert any("internal notes" in p for p in rules(tb, "Per our deal notes, we need more.", "decline"))
+
+
+# ---------------------------------------------------------------------------
+# Terminal nodes
+# ---------------------------------------------------------------------------
+
+def test_resolve_outgoing_message(tb):
+    f = tb.ref("resolve_outgoing_message")
+    assert f("DRAFT", {"decision": "approve"}) == "DRAFT"
+    assert f("DRAFT", {"decision": "edit", "edited_draft": "EDITED"}) == "EDITED"
+    assert f("DRAFT", {"decision": "reject"}) is None
+
+
+def test_edit_without_text_is_rejected(tb):
+    tb.inject(
+        "try:\n"
+        "    resolve_outgoing_message('DRAFT', {'decision': 'edit', 'edited_draft': '  '})\n"
+        "    _edit_error = None\n"
+        "except ValueError as e:\n"
+        "    _edit_error = str(e)\n"
+    )
+    assert "requires edited_draft" in tb.ref("_edit_error")
+
+
+def test_quarantine_record_and_jsonl_append(tb, tmp_path):
+    state = {"email": as_input_email(EMAILS_BY_ID["case_11"]), "injection_reasons": ["pattern: addresses_ai"]}
+    record = tb.ref("build_quarantine_record")(state)
+    assert record["reasons"] == ["pattern: addresses_ai"] and record["body"] == EMAILS_BY_ID["case_11"]["body"]
+    path = str(tmp_path / "q.jsonl")
+    tb.ref("append_jsonl")(path, record)
+    tb.ref("append_jsonl")(path, record)
+    lines = (tmp_path / "q.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2 and json.loads(lines[0])["subject"] == record["subject"]
+
+
+# ---------------------------------------------------------------------------
+# Drafter and compliance validator: LLM smoke tests (shape only)
+# ---------------------------------------------------------------------------
+
+def drafter_state(offer=None, verdict=None):
+    return {"offer": offer or make_offer(), "verdict": verdict or make_verdict(),
+            "deal_notes_context": [{"source": "agency_counter_policy.txt", "text": "Counters must use standard structures."}],
+            "draft": None, "compliance_feedback": [], "retry_count": 0}
+
+
+@requires_llm
+@pytest.mark.llm
+@pytest.mark.parametrize("verdict_kw, expected_action", [
+    ({}, "accept"),
+    ({"status": "conflict", "below_minimum": True, "conflicts": [LOW]}, "counter"),
+])
+def test_drafter_shape(tb_llm, verdict_kw, expected_action):
+    update = tb_llm.ref("drafter")(drafter_state(verdict=make_verdict(**verdict_kw)))
+    assert set(update) == {"draft", "draft_action"}
+    assert update["draft_action"] == expected_action
+    assert update["draft"].startswith("Subject: ") and len(update["draft"]) > 80
+
+
+@requires_llm
+@pytest.mark.llm
+def test_compliance_validator_shape(tb_llm):
+    state = drafter_state()
+    state.update({"draft": "Subject: x\n\nHi Dana,\n\nWe're happy to accept.\n\nBest", "draft_action": "accept"})
+    update = tb_llm.ref("compliance_validator")(state)
+    assert set(update) == {"compliance_passed", "compliance_feedback"}
+    assert isinstance(update["compliance_passed"], bool)
+    assert all(isinstance(f, str) for f in update["compliance_feedback"])
