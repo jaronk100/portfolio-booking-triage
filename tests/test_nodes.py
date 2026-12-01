@@ -29,7 +29,7 @@ requires_llm = pytest.mark.skipif(
 )
 
 # Cells with no network or API calls. Executed once per test module.
-DETERMINISTIC_CELLS = ["config", "calendar_data", "schemas", "state", "sanitizer", "extractor", "retriever", "conflict_checker", "drafter", "compliance", "terminal_nodes", "routing_sanitizer", "retry_loop", "approval_gate", "human_input", "graph", "runner"]
+DETERMINISTIC_CELLS = ["config", "tracing", "calendar_data", "schemas", "state", "sanitizer", "extractor", "retriever", "conflict_checker", "drafter", "compliance", "terminal_nodes", "routing_sanitizer", "retry_loop", "approval_gate", "human_input", "graph", "runner", "trace_summary"]
 LLM_CELLS = ["config", "secrets", "schemas", "state", "llm", "sanitizer", "extractor", "retriever", "conflict_checker", "drafter", "compliance", "terminal_nodes"]
 
 # Run the tests in the same kernel the notebook declares (the project's .venv), not whatever
@@ -714,3 +714,61 @@ def test_scripted_mode_collects_decisions_in_order(tb):
     d = tb.ref("_d")
     assert [x["decision"] for x in d] == ["edit", "reject", "approve"]
     assert "Booking Coordinator" in d[0]["edited_draft"]
+
+
+# ---------------------------------------------------------------------------
+# Tracing: TRACING_ENABLED derivation and the summary line (outcome text is local)
+# ---------------------------------------------------------------------------
+
+def tracing_enabled_with_env(tb, **env) -> bool:
+    """Re-run the notebook's tracing cell with the given env vars, return TRACING_ENABLED, then restore."""
+    tb.inject(
+        "_saved_env = {k: os.environ.get(k) for k in ('LANGCHAIN_TRACING_V2', 'LANGCHAIN_API_KEY', 'LANGCHAIN_PROJECT')}\n"
+        f"os.environ.update({env!r})\n"
+    )
+    tb.execute_cell("tracing")
+    enabled = tb.ref("TRACING_ENABLED")
+    tb.inject(
+        "for _k, _v in _saved_env.items():\n"
+        "    os.environ.pop(_k, None) if _v is None else os.environ.__setitem__(_k, _v)\n"
+    )
+    tb.execute_cell("tracing")
+    return enabled
+
+
+def test_tracing_flag_is_derived_from_env(tb):
+    on = {"LANGCHAIN_TRACING_V2": "true", "LANGCHAIN_API_KEY": "lsv2_test", "LANGCHAIN_PROJECT": "p"}
+    assert tracing_enabled_with_env(tb, **on) is True
+    assert tracing_enabled_with_env(tb, **{**on, "LANGCHAIN_TRACING_V2": "false"}) is False
+    assert tracing_enabled_with_env(tb, **{**on, "LANGCHAIN_API_KEY": "_____"}) is False
+    assert tracing_enabled_with_env(tb, **{**on, "LANGCHAIN_PROJECT": ""}) is False
+
+
+def test_describe_outcome_quarantined(tb):
+    assert tb.ref("describe_outcome")({"injection_detected": True}) == "quarantined (injection)"
+
+
+def test_describe_outcome_full_run(tb):
+    state = {"injection_detected": False, "verdict": make_verdict(status="conflict", conflicts=[CAL, RAD]),
+             "draft_action": "decline", "retry_count": 2, "needs_manual_rewrite": True,
+             "human_decision": {"decision": "reject"}, "final_sent": None}
+    assert tb.ref("describe_outcome")(state) == (
+        "conflict [calendar, radius] -> decline | retried 2x, needs manual rewrite | reviewer: reject, not sent")
+
+
+def test_print_trace_summary_when_disabled_says_how_to_enable(tb):
+    tb.inject(
+        "_saved_tracing = TRACING_ENABLED\n"
+        "TRACING_ENABLED = False\n"
+        "import io, contextlib\n"
+        "_buf = io.StringIO()\n"
+        "with contextlib.redirect_stdout(_buf):\n"
+        "    print_trace_summary('abc', 'case_99 (test)', {'injection_detected': True})\n"
+        "_line = _buf.getvalue()\n"
+        "TRACING_ENABLED = _saved_tracing\n"
+    )
+    line = tb.ref("_line")
+    assert line.count("\n") == 1
+    assert "case_99 (test)" in line and "outcome (from graph state): quarantined" in line
+    assert "tracing disabled" in line and "LANGCHAIN_TRACING_V2=true" in line
+    assert "smith.langchain.com" not in line
