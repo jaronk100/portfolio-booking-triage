@@ -29,8 +29,8 @@ requires_llm = pytest.mark.skipif(
 )
 
 # Cells with no network or API calls. Executed once per test module.
-DETERMINISTIC_CELLS = ["config", "calendar_data", "schemas", "state", "sanitizer", "extractor"]
-LLM_CELLS = ["config", "secrets", "schemas", "state", "llm", "sanitizer", "extractor"]
+DETERMINISTIC_CELLS = ["config", "calendar_data", "schemas", "state", "sanitizer", "extractor", "retriever", "conflict_checker"]
+LLM_CELLS = ["config", "secrets", "schemas", "state", "llm", "sanitizer", "extractor", "retriever", "conflict_checker"]
 
 OFFER_EMAILS = json.loads((ROOT / "data" / "offer_emails.json").read_text(encoding="utf-8"))
 EMAILS_BY_ID = {e["id"]: e for e in OFFER_EMAILS}
@@ -193,3 +193,134 @@ def test_extractor_shape_on_messy_offers(tb_llm, case_id):
     # Each messy email has at least one genuinely ambiguous term ("all in", two dates, no deal
     # type). If this fails, the extractor prompt is guessing instead of flagging: tune the prompt.
     assert offer["needs_clarification"] is True
+
+
+# ---------------------------------------------------------------------------
+# Deal-notes retriever
+# ---------------------------------------------------------------------------
+
+def test_retrieval_query_skips_unknown_fields(tb):
+    q = tb.ref("build_retrieval_query")(make_offer(venue_city=None, deal_type="unknown"))
+    assert q == "The Lantern Society | Union Transfer | Harbor & Pine Presents"
+
+
+@requires_llm
+@pytest.mark.llm
+def test_retriever_shape_and_policy_note_always_first(tb_llm):
+    if not (ROOT / "data" / "vector_store").exists():
+        pytest.skip("vector store not built; run the notebook's Part 1 first")
+    ctx = tb_llm.ref("deal_notes_retriever")({"offer": make_offer()})["deal_notes_context"]
+    assert ctx[0]["source"] == "agency_counter_policy.txt"
+    assert len(ctx) == 4 and all(c["text"] for c in ctx)
+    assert len({c["source"] for c in ctx}) == 4, "policy note must not be duplicated by the similarity search"
+
+
+# ---------------------------------------------------------------------------
+# Conflict checker (deterministic): clean, calendar, radius, below-minimum, plus edge cases
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def calendar_db(tb, tmp_path_factory):
+    """A throwaway copy of the synthetic calendar, built by the notebook's own build_calendar_db."""
+    path = tmp_path_factory.mktemp("cal") / "holds_calendar.db"
+    tb.ref("build_calendar_db")(str(path))
+    return str(path)
+
+
+def check(tb, db, **overrides):
+    return tb.ref("check_offer_conflicts")(make_offer(**overrides), db)
+
+
+def conflict_kinds(verdict: dict) -> list:
+    return sorted(c["kind"] for c in verdict["conflicts"])
+
+
+def test_haversine_known_distance(tb):
+    # Chicago (Metro) to Milwaukee (Turner Hall) is ~77 miles in a straight line.
+    miles = tb.ref("haversine_miles")(41.9496, -87.6585, 43.0436, -87.9140)
+    assert 75 < miles < 79
+
+
+def test_conflict_clean_offer(tb, calendar_db):
+    # Lantern Society, Union Transfer, 2027-09-11, $24k: nothing nearby, above the $20k primary minimum.
+    v = check(tb, calendar_db)
+    assert v["status"] == "clean"
+    assert v["conflicts"] == [] and v["missing"] == []
+    assert v["below_minimum"] is False and v["minimum_guarantee"] == 20000
+
+
+def test_conflict_calendar_only(tb, calendar_db):
+    # Marlowe Vance is confirmed at The Fillmore (SF) on 2027-04-02; LA is ~347 mi away (> 150 mi radius).
+    v = check(tb, calendar_db, artist_name="Marlowe Vance", venue_name="Teragram Ballroom",
+              venue_city="Los Angeles", show_date="2027-04-02", guarantee_usd=13000.0)
+    assert v["status"] == "conflict"
+    assert conflict_kinds(v) == ["calendar"]
+    assert v["conflicts"][0]["event_id"] == "E003"
+
+
+def test_conflict_radius_only(tb, calendar_db):
+    # Milwaukee is ~77 mi and 35 days from the confirmed Metro (Chicago) show; Lantern radius is 200 mi / 90 days.
+    v = check(tb, calendar_db, venue_name="Turner Hall Ballroom", venue_city="Milwaukee",
+              show_date="2027-04-24", guarantee_usd=18000.0)
+    assert v["status"] == "conflict"
+    assert conflict_kinds(v) == ["radius"]
+    assert v["conflicts"][0]["event_id"] == "E006"
+
+
+def test_conflict_calendar_and_radius(tb, calendar_db):
+    # DJ Sola: San Antonio on the same night as the confirmed Austin show, ~72 mi away (radius 100 mi).
+    v = check(tb, calendar_db, artist_name="Sola", venue_name="Paper Tiger", venue_city="San Antonio",
+              show_date="2027-03-27", deal_type="flat", guarantee_usd=7000.0, backend_percentage=None)
+    assert conflict_kinds(v) == ["calendar", "radius"]
+
+
+def test_conflict_below_minimum(tb, calendar_db):
+    # $6,500 for The Lantern Society at a primary-market venue (minimum $20,000).
+    v = check(tb, calendar_db, venue_name="Ogden Theatre", venue_city="Denver", show_date="2027-07-10",
+              deal_type="flat", guarantee_usd=6500.0, backend_percentage=None)
+    assert v["status"] == "conflict"
+    assert conflict_kinds(v) == ["below_minimum"]
+    assert v["below_minimum"] is True and v["minimum_guarantee"] == 20000
+
+
+def test_guarantee_exactly_at_minimum_is_not_below(tb, calendar_db):
+    v = check(tb, calendar_db, guarantee_usd=20000.0)
+    assert v["below_minimum"] is False and v["status"] == "clean"
+
+
+def test_door_deal_counts_as_below_minimum(tb, calendar_db):
+    v = check(tb, calendar_db, deal_type="door_deal", guarantee_usd=None, backend_percentage=70.0)
+    assert v["below_minimum"] is True and conflict_kinds(v) == ["below_minimum"]
+
+
+def test_lower_priority_hold_is_noted_not_blocking(tb, calendar_db):
+    # The Paramount (Huntington, NY) is ~29 mi and 42 days from a 3rd hold at Brooklyn Steel.
+    v = check(tb, calendar_db, venue_name="The Paramount", venue_city="Long Island", show_date="2027-06-26",
+              alternate_dates=["2027-06-27"], guarantee_usd=17500.0)
+    assert v["status"] == "clean"
+    assert any("lower-priority hold" in n for n in v["notes"])
+    assert any(n.startswith("Alternate date 2027-06-27: clean") for n in v["notes"])
+
+
+def test_promoters_own_first_hold_is_not_a_conflict(tb, calendar_db):
+    # The Sinclair holds 2027-03-06 (1st hold) for The Lantern Society; an offer for that same slot isn't a conflict.
+    v = check(tb, calendar_db, venue_name="The Sinclair", venue_city="Cambridge", show_date="2027-03-06",
+              guarantee_usd=16000.0)
+    assert v["conflicts"] == []
+    assert any("may be confirming that hold" in n for n in v["notes"])
+
+
+def test_unknown_venue_is_incomplete_not_clean(tb, calendar_db):
+    v = check(tb, calendar_db, venue_name="Some Bar Nobody Has Heard Of", venue_city="Nowhere")
+    assert v["status"] == "incomplete"
+    assert v["venue_id"] is None and v["missing"]
+
+
+def test_missing_date_is_incomplete(tb, calendar_db):
+    v = check(tb, calendar_db, show_date=None)
+    assert v["status"] == "incomplete" and "show date" in v["missing"]
+
+
+def test_name_resolution_tolerates_informal_names(tb, calendar_db):
+    v = check(tb, calendar_db, artist_name="lantern society", venue_name="union transfer", venue_city=None)
+    assert v["artist_id"] == "A2" and v["venue_id"] == "V14"
