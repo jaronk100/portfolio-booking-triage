@@ -1,0 +1,19 @@
+# Secrets: real values live only in .env (see .env.example for the names)
+.env
+
+# Local virtual environment
+.venv/
+
+# Generated at runtime by the notebook
+data/*.db
+data/*.db-*
+data/vector_store/
+checkpoints*.db
+checkpoints*.db-*
+data/offer_log.jsonl
+
+# Python / Jupyter clutter
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/

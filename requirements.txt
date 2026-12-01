@@ -1,0 +1,16 @@
+# Core orchestration
+langgraph
+langgraph-checkpoint-sqlite
+langchain-core
+langsmith
+pydantic
+python-dotenv
+
+# Notebook + tests (testbook runs functions directly from the notebook)
+ipykernel
+nbclient
+nbformat
+pytest
+testbook
+
+# Provider, embedding, and vector-store packages are added once those choices are made.
