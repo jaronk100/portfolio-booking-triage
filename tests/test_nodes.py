@@ -29,7 +29,7 @@ requires_llm = pytest.mark.skipif(
 )
 
 # Cells with no network or API calls. Executed once per test module.
-DETERMINISTIC_CELLS = ["config", "calendar_data", "schemas", "state", "sanitizer", "extractor", "retriever", "conflict_checker", "drafter", "compliance", "terminal_nodes", "routing_sanitizer", "graph"]
+DETERMINISTIC_CELLS = ["config", "calendar_data", "schemas", "state", "sanitizer", "extractor", "retriever", "conflict_checker", "drafter", "compliance", "terminal_nodes", "routing_sanitizer", "retry_loop", "graph"]
 LLM_CELLS = ["config", "secrets", "schemas", "state", "llm", "sanitizer", "extractor", "retriever", "conflict_checker", "drafter", "compliance", "terminal_nodes"]
 
 OFFER_EMAILS = json.loads((ROOT / "data" / "offer_emails.json").read_text(encoding="utf-8"))
@@ -531,3 +531,97 @@ def test_drafter_input_schema_excludes_raw_email(tb):
     )
     assert "email" not in tb.ref("_seen")["keys"]
     assert tb.ref("_drafter_schema_ok") is True
+
+
+# ---------------------------------------------------------------------------
+# Retry loop: counter and routing at each boundary
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("retry_count, expected", [
+    (0, "redraft"),          # under cap
+    (1, "redraft"),          # under cap (MAX_RETRIES - 1)
+    (2, "manual_rewrite"),   # at cap
+    (3, "manual_rewrite"),   # over cap: still stops
+])
+def test_route_after_compliance_on_failure(tb, retry_count, expected):
+    assert tb.ref("MAX_RETRIES") == 2, "boundary cases below assume MAX_RETRIES = 2"
+    assert tb.ref("route_after_compliance")({"compliance_passed": False, "retry_count": retry_count}) == expected
+
+
+@pytest.mark.parametrize("retry_count", [0, 1, 2, 3])
+def test_route_after_compliance_pass_always_approves(tb, retry_count):
+    assert tb.ref("route_after_compliance")({"compliance_passed": True, "retry_count": retry_count}) == "approve"
+
+
+def test_redraft_increments_retry_count(tb):
+    # Swap in a fake write_draft (no LLM) just for this call, then restore the real one.
+    tb.inject(
+        "_real_write_draft = write_draft\n"
+        "write_draft = lambda state, revising: {'draft': 'fixed', 'draft_action': 'accept', '_revising': revising}\n"
+        "try:\n"
+        "    _redraft_out = redraft({'retry_count': 1, 'draft': 'old', 'compliance_feedback': ['x']})\n"
+        "finally:\n"
+        "    write_draft = _real_write_draft\n"
+    )
+    out = tb.ref("_redraft_out")
+    assert out["retry_count"] == 2 and out["_revising"] is True
+
+
+def test_flag_manual_rewrite(tb):
+    assert tb.ref("flag_manual_rewrite")({}) == {"needs_manual_rewrite": True}
+
+
+@pytest.fixture(scope="module")
+def tb_fake_llm():
+    """A separate kernel where every LLM-backed step is replaced by a deterministic fake,
+    so the whole graph can run end to end without an API key."""
+    with testbook(NOTEBOOK, execute=DETERMINISTIC_CELLS, timeout=120) as nb:
+        nb.inject(
+            "def injection_sanitizer(state):\n"
+            "    return {'injection_detected': False, 'injection_reasons': []}\n"
+            "def offer_extractor(state):\n"
+            "    return {'offer': validate_offer(dict(_FAKE_OFFER), '2026-12-01')}\n"
+            "def deal_notes_retriever(state):\n"
+            "    return {'deal_notes_context': []}\n"
+            "_draft_calls = []\n"
+            "def write_draft(state, revising):\n"
+            "    _draft_calls.append(revising)\n"
+            "    return {'draft': f'draft #{len(_draft_calls)}', 'draft_action': 'accept'}\n"
+            "_COMPLIANCE_RESULTS = []\n"
+            "def compliance_validator(state):\n"
+            "    passed = _COMPLIANCE_RESULTS.pop(0)\n"
+            "    return {'compliance_passed': passed, 'compliance_feedback': [] if passed else ['fix it']}\n"
+        )
+        yield nb
+
+
+def run_fake_graph(nb, compliance_results: list) -> dict:
+    nb.inject(
+        f"_FAKE_OFFER = {make_offer()!r}\n"
+        "_draft_calls.clear()\n"
+        f"_COMPLIANCE_RESULTS[:] = {compliance_results!r}\n"
+        "_final = build_graph().invoke({'email': {'sender': 's', 'subject': 's', 'body': 'b', 'received_date': '2026-12-01'},\n"
+        "                               'retry_count': 0})\n"
+        "_summary = {'retry_count': _final['retry_count'], 'draft': _final['draft'],\n"
+        "            'needs_manual_rewrite': _final.get('needs_manual_rewrite', False), 'drafts': list(_draft_calls)}\n"
+    )
+    return nb.ref("_summary")
+
+
+def test_loop_passes_first_time(tb_fake_llm):
+    s = run_fake_graph(tb_fake_llm, [True])
+    assert s == {"retry_count": 0, "draft": "draft #1", "needs_manual_rewrite": False, "drafts": [False]}
+
+
+def test_loop_recovers_after_one_retry(tb_fake_llm):
+    s = run_fake_graph(tb_fake_llm, [False, True])
+    assert s["retry_count"] == 1 and s["draft"] == "draft #2" and s["needs_manual_rewrite"] is False
+    assert s["drafts"] == [False, True]   # first draft, then one revision
+
+
+def test_loop_is_bounded_by_max_retries(tb_fake_llm):
+    # Compliance would fail forever; the loop must stop after MAX_RETRIES (2) redrafts.
+    s = run_fake_graph(tb_fake_llm, [False] * 10)
+    assert s["retry_count"] == 2
+    assert s["drafts"] == [False, True, True]   # 1 + MAX_RETRIES drafts in total
+    assert s["needs_manual_rewrite"] is True
