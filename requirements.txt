@@ -13,4 +13,7 @@ nbformat
 pytest
 testbook
 
-# Provider, embedding, and vector-store packages are added once those choices are made.
+# Provider, embeddings, vector store
+langchain-openai
+langchain-chroma
+chromadb
